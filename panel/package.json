@@ -1,6 +1,7 @@
 {
   "name": "the-harbor-panel",
   "private": true,
+  "license": "MIT",
   "description": "Private dashboard of every Docker Compose project on a server",
   "main": "server.js",
   "scripts": {

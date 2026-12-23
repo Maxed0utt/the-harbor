@@ -127,3 +127,7 @@ No dependencies. Node 22+. See `CONTRIBUTING.md` before changing `main`.
 node --test
 cd panel && DOCKER_URL=http://127.0.0.1:2375 PORT=8801 node server.js
 ```
+
+## License
+
+[MIT](LICENSE)
