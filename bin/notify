@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Post a message to the Discord channel webhook in .env (DISCORD_WEBHOOK_URL).
+#
+#   bin/notify "Backup failed for shop"
+#   bin/notify --test
+#
+# Does nothing (exit 0) when no webhook is configured, so callers never fail
+# because of it. Mentions are disabled so error text cannot ping anyone.
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+if [ -z "${DISCORD_WEBHOOK_URL:-}" ] && [ -f "$ROOT/.env" ]; then
+  DISCORD_WEBHOOK_URL=$(grep -E '^DISCORD_WEBHOOK_URL=' "$ROOT/.env" | tail -n 1 | cut -d= -f2-)
+fi
+[ -n "${DISCORD_WEBHOOK_URL:-}" ] || exit 0
+if [ -z "${SERVER_NAME:-}" ] && [ -f "$ROOT/.env" ]; then
+  SERVER_NAME=$(grep -E '^SERVER_NAME=' "$ROOT/.env" | tail -n 1 | cut -d= -f2- | tr -d "\"'")
+fi
+
+message=${1:-}
+[ "$message" = --test ] && message="The Harbor on ${SERVER_NAME:-$(hostname)} can reach this channel. Backup and deploy failures will be posted here."
+[ -n "$message" ] || { echo 'usage: bin/notify <message>' >&2; exit 2; }
+
+# Discord's limit is 2000 characters.
+message=${message:0:1900}
+
+# JSON-escape: backslash, quote, newline, tab; drop other control characters.
+json=$(printf '%s' "$message" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' | tr -d '\000-\010\013-\037' | awk '{printf "%s%s", (NR > 1 ? "\\n" : ""), $0}')
+
+curl -fsS -m 15 -H 'Content-Type: application/json' \
+  -d "{\"username\":\"The Harbor\",\"content\":\"$json\",\"allowed_mentions\":{\"parse\":[]}}" \
+  "$DISCORD_WEBHOOK_URL" > /dev/null \
+  || { echo 'Discord notification failed' >&2; exit 1; }

@@ -1,0 +1,12 @@
+# Template: bin/install-timer fills in the @...@ values.
+[Unit]
+Description=The Harbor: nightly backups at @TIME@ @TZ@
+
+[Timer]
+OnCalendar=*-*-* @TIME@:00 @TZ@
+RandomizedDelaySec=10min
+# Run on next boot if the server was off at that time.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

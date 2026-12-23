@@ -1,0 +1,42 @@
+# The Harbor: private dashboard for every Docker project on this server.
+# It has no login: never expose it to the internet. PANEL_BIND in .env chooses
+# the address it listens on (default: this machine only).
+name: the-harbor
+
+services:
+  # Read-only window onto Docker: only container listing is allowed (no POST,
+  # no exec, no images, no networks). The raw socket never reaches the panel.
+  socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1
+      POST: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-api
+
+  panel:
+    build: ./panel
+    restart: unless-stopped
+    mem_limit: 128m
+    environment:
+      DOCKER_URL: http://socket-proxy:2375
+      TZ: ${TZ:-UTC}
+      STATE_DIR: /state
+    # Backup results written by bin/backup, shown on each project card.
+    volumes:
+      - ./state:/state:ro
+    ports:
+      - '${PANEL_BIND:-127.0.0.1}:${PANEL_PORT:-8800}:8800'
+    depends_on:
+      - socket-proxy
+    networks:
+      - docker-api
+      - default
+
+networks:
+  # Internal: the socket proxy has no route out and no published port.
+  docker-api:
+    internal: true

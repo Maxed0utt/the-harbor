@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# Back up every source in config/backups.conf (or only the given projects),
+# encrypt each backup with age and upload it to Cloudflare R2.
+#
+#   bin/backup                          everything
+#   bin/backup shop                     one project
+#   bin/backup --reason pre-deploy shop
+#
+# A project's backup only counts once its encrypted file is in R2 with the
+# same size as the local copy. Exits non-zero if any source failed, so a
+# deploy can refuse to continue. Results land in state/<project>.json for the
+# panel. Only the public key lives on the server; backups cannot be decrypted here.
+set -Eeuo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+CONF=$ROOT/config/backups.conf
+RECIPIENT_FILE=$ROOT/config/backup-recipient.txt
+STATE=$ROOT/state
+STAGING=$ROOT/staging
+TOOLS_IMAGE=the-harbor-tools
+
+reason=manual
+wanted=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --reason) reason=$2; shift 2 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    *) wanted+=("$1"); shift ;;
+  esac
+done
+[[ $reason =~ ^[a-z-]+$ ]] || { echo "bad --reason: $reason" >&2; exit 2; }
+
+# This server's settings; see .env.example.
+[ -f "$ROOT/.env" ] || { echo 'missing .env: copy .env.example and fill it in' >&2; exit 2; }
+set -a
+# shellcheck disable=SC1091
+. "$ROOT/.env"
+set +a
+export RCLONE_CONFIG_R2_TYPE=s3 RCLONE_CONFIG_R2_PROVIDER=Cloudflare \
+  RCLONE_CONFIG_R2_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID:-} \
+  RCLONE_CONFIG_R2_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY:-} \
+  RCLONE_CONFIG_R2_ENDPOINT=${R2_ENDPOINT:-} \
+  RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
+
+mkdir -p "$STATE" "$STAGING"
+chmod 700 "$STAGING"
+
+# One backup at a time (nightly timer vs. a deploy).
+exec 9> "$STATE/.lock"
+flock -w 3600 9 || { echo 'another backup is still running' >&2; exit 1; }
+
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
+
+# Plaintext staging files are removed whatever happens, and any failure
+# (a source failing or the script itself dying) is posted to Discord.
+failure_summary=''
+last_error=''
+trap 'last_error="line $LINENO: $BASH_COMMAND"' ERR
+on_exit() {
+  local status=$?
+  rm -f "$STAGING"/*.gz "$STAGING"/*.age "$STAGING/err" 2>/dev/null || true
+  if [ "$status" -ne 0 ]; then
+    "$ROOT/bin/notify" "**The Harbor backup FAILED** ($reason) on ${SERVER_NAME:-$(hostname)}
+${failure_summary:-The backup script stopped early (exit $status${last_error:+, $last_error}).}
+Logs: \`journalctl -u the-harbor-backup -n 50\` ${PANEL_URL:+· panel: $PANEL_URL}" || true
+  fi
+}
+trap on_exit EXIT
+
+# Checked after the trap is set, so a broken setup is reported too.
+config_error() { failure_summary="Setup problem: $1"; echo "$1" >&2; exit 2; }
+for name in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_ENDPOINT R2_BUCKET; do
+  [ -n "${!name:-}" ] || config_error "$name is not set in .env"
+done
+[ -f "$CONF" ] || config_error 'missing config/backups.conf: copy config/backups.conf.example and list your projects'
+[ -f "$RECIPIENT_FILE" ] || config_error 'missing config/backup-recipient.txt: put your age public key in it (docs/r2-setup.md)'
+RECIPIENT=$(tr -d '[:space:]' < "$RECIPIENT_FILE")
+[[ $RECIPIENT =~ ^age1[a-z0-9]+$ ]] || config_error 'config/backup-recipient.txt does not hold an age public key (age1...)'
+prefix=${BACKUP_PREFIX:-}
+prefix=${prefix%/}
+[[ -z $prefix || $prefix =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] || config_error "bad BACKUP_PREFIX in .env: $prefix"
+
+docker build -q -t "$TOOLS_IMAGE" "$ROOT/tools" > /dev/null
+
+# Run a command in the tools image with the R2 settings and staging folder.
+tools() {
+  docker run --rm -i \
+    -e RCLONE_CONFIG_R2_TYPE -e RCLONE_CONFIG_R2_PROVIDER -e RCLONE_CONFIG_R2_ACCESS_KEY_ID \
+    -e RCLONE_CONFIG_R2_SECRET_ACCESS_KEY -e RCLONE_CONFIG_R2_ENDPOINT -e RCLONE_CONFIG_R2_NO_CHECK_BUCKET \
+    -v "$STAGING:/staging" "$TOOLS_IMAGE" "$@"
+}
+
+# --- dumpers: write a plain dump to stdout ---------------------------------
+
+dump_mariadb() {
+  docker exec "$1" sh -c '
+    set -eu
+    export MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-${MYSQL_ROOT_PASSWORD:-}}"
+    client=$(command -v mariadb || command -v mysql)
+    dumper=$(command -v mariadb-dump || command -v mysqldump)
+    dbs=$("$client" -uroot -N -e "SHOW DATABASES" | grep -Ev "^(information_schema|performance_schema|mysql|sys)$" || true)
+    [ -n "$dbs" ] || { echo "no databases found" >&2; exit 1; }
+    exec "$dumper" -uroot --single-transaction --routines --events --triggers --hex-blob --databases $dbs'
+}
+
+dump_postgres() {
+  docker exec "$1" sh -c 'exec pg_dumpall -U "$POSTGRES_USER" --clean --if-exists'
+}
+
+dump_files() {
+  local mount
+  case $1 in
+    volume:*) mount="${1#volume:}:/src" ;;
+    dir:*) mount="${1#dir:}:/src" ;;
+    *) echo "files source must be volume:<name> or dir:<path>: $1" >&2; return 1 ;;
+  esac
+  # SQLite files are copied with the online backup API as their owner (so no
+  # root-owned -wal/-shm files are left behind), then integrity-checked.
+  docker run --rm -v "$mount" --tmpfs /work:size=2g "$TOOLS_IMAGE" sh -c '
+    set -eu
+    mkdir -p /work/out
+    cd /src
+    tar -cf - --exclude="*.db" --exclude="*.db-wal" --exclude="*.db-shm" --exclude="*.db-journal" --exclude="*.log" . | tar -xf - -C /work/out
+    chmod -R a+rwX /work/out
+    find . -type f -name "*.db" | while read -r db; do
+      mkdir -p "/work/out/$(dirname "$db")" && chmod a+rwx "/work/out/$(dirname "$db")"
+      su-exec "$(stat -c %u:%g "$db")" sqlite3 "$db" ".backup /work/out/$db"
+      [ "$(sqlite3 "/work/out/$db" "PRAGMA integrity_check")" = ok ] || { echo "integrity check failed: $db" >&2; exit 1; }
+    done
+    tar -C /work/out -cf - .'
+}
+
+# Check a gzip'd dump looks complete before it is trusted.
+verify_dump() {
+  local kind=$1 file=$2
+  gzip -t "$file" || return 1
+  case $kind in
+    mariadb) zcat "$file" | tail -n 1 | grep -q 'Dump completed' ;;
+    postgres) zcat "$file" | tail -n 5 | grep -q 'PostgreSQL database cluster dump complete' ;;
+    files) zcat "$file" | tar -tf - > /dev/null ;;
+  esac
+}
+
+# --- one source -------------------------------------------------------------
+
+# Dump, verify, encrypt and upload one source. Prints the R2 key and size.
+backup_source() {
+  local project=$1 kind=$2 source=$3
+  local stamp name ext gz enc key local_size remote_size
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  name=$(printf '%s' "${source#*:}" | tr -c 'A-Za-z0-9._-' '_')
+  ext=$([ "$kind" = files ] && echo tar || echo sql)
+  gz="$STAGING/$project-$kind-$name-$stamp.$ext.gz"
+  enc="$gz.age"
+  key="${prefix:+$prefix/}$project/$(date -u +%Y/%m/%d)/$(basename "$enc")"
+  key=${key/%.$ext.gz.age/-$reason.$ext.gz.age}
+
+  case $kind in
+    mariadb) dump_mariadb "$source" ;;
+    postgres) dump_postgres "$source" ;;
+    files) dump_files "$source" ;;
+    *) echo "unknown kind: $kind" >&2; return 1 ;;
+  esac | gzip -6 > "$gz" || { echo "dump failed" >&2; return 1; }
+  verify_dump "$kind" "$gz" || { echo "dump looks incomplete" >&2; return 1; }
+
+  # errexit is off inside `if out=$(...)`, so every step checks itself.
+  tools age -r "$RECIPIENT" < "$gz" > "$enc" || { echo "encryption failed" >&2; return 1; }
+  rm -f "$gz"
+  tools rclone copyto "/staging/$(basename "$enc")" "r2:$R2_BUCKET/$key" || { echo "upload failed" >&2; return 1; }
+
+  local_size=$(stat -c %s "$enc")
+  remote_size=$(tools rclone lsjson "r2:$R2_BUCKET/$key" | grep -o '"Size":[0-9]*' | cut -d: -f2) || true
+  rm -f "$enc"
+  [ "$local_size" = "$remote_size" ] || { echo "uploaded size $remote_size != local $local_size" >&2; return 1; }
+  printf '%s %s\n' "$key" "$local_size"
+}
+
+# --- state for the panel ------------------------------------------------------
+
+write_state() {
+  local project=$1 ok=$2 files_json=$3 error=$4
+  local file="$STATE/$project.json" now last_success
+  now=$(date -u +%FT%TZ)
+  last_success=$(grep -o '"lastSuccess":"[^"]*"' "$file" 2>/dev/null | cut -d'"' -f4 || true)
+  [ "$ok" = true ] && last_success=$now
+  printf '{"project":"%s","ok":%s,"reason":"%s","lastAttempt":"%s","lastSuccess":"%s","error":"%s","files":[%s]}\n' \
+    "$project" "$ok" "$reason" "$now" "$last_success" "$(printf '%s' "$error" | tr -d '"\\' | tr '\n' ' ')" "$files_json" \
+    > "$file.tmp"
+  mv "$file.tmp" "$file"
+}
+
+# --- main ---------------------------------------------------------------------
+
+declare -A seen=() failed=() files=() errors=()
+order=()
+# The config is read on fd 3 so `docker run -i` cannot swallow its lines.
+while read -r project kind source _ <&3; do
+  [[ -z ${project:-} || $project == \#* ]] && continue
+  if [ ${#wanted[@]} -gt 0 ] && [[ ! " ${wanted[*]} " == *" $project "* ]]; then continue; fi
+  [ -n "${seen[$project]:-}" ] || order+=("$project")
+  seen[$project]=1
+  log "backing up $project ($kind $source)"
+  if out=$(backup_source "$project" "$kind" "$source" 2> "$STAGING/err"); then
+    read -r key size <<< "$out"
+    log "  ok  $key ($size bytes)"
+    files[$project]+="${files[$project]:+,}{\"key\":\"$key\",\"size\":$size}"
+  else
+    err=$(tail -n 3 "$STAGING/err")
+    log "  FAILED: $err"
+    failed[$project]=1
+    errors[$project]+="$kind $source: $err. "
+  fi
+  rm -f "$STAGING/err"
+done 3< "$CONF"
+
+[ ${#seen[@]} -gt 0 ] || [ ${#wanted[@]} -gt 0 ] || config_error 'config/backups.conf lists nothing to back up'
+
+for project in "${wanted[@]}"; do
+  [ -n "${seen[$project]:-}" ] || { log "no backup sources configured for $project"; failed[$project]=1; order+=("$project"); }
+done
+
+for project in "${order[@]}"; do
+  if [ -n "${failed[$project]:-}" ]
+  then write_state "$project" false "${files[$project]:-}" "${errors[$project]:-not configured}"
+  else write_state "$project" true "${files[$project]:-}" ''
+  fi
+done
+
+if [ ${#failed[@]} -gt 0 ]; then
+  log "FAILED: ${!failed[*]}"
+  for project in "${!failed[@]}"; do
+    failure_summary+="- $project: ${errors[$project]:-no backup sources configured}"$'\n'
+  done
+  exit 1
+fi
+log "all backups uploaded"

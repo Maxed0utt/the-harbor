@@ -1,0 +1,13 @@
+{
+  "name": "the-harbor-panel",
+  "private": true,
+  "description": "Private dashboard of every Docker Compose project on a server",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

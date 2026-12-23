@@ -1,0 +1,20 @@
+# What `bin/backup` saves, one line per source. Copy to config/backups.conf
+# (not tracked by git) and replace the examples with your own projects.
+#
+#   project   Compose project name as shown on the panel (also the folder in
+#             the bucket). Repeat it to back up several sources of one project.
+#   kind      mariadb   every non-system MariaDB/MySQL database in the container
+#             postgres  pg_dumpall in the container
+#             files     a tar of a Docker volume (volume:<name>) or host folder
+#                       (dir:<absolute path>); *.db SQLite files inside are
+#                       copied with SQLite's online backup so a live app gives
+#                       a consistent copy
+#   source    container name for mariadb/postgres, volume:/dir: for files
+#
+# Find names with `docker ps` and `docker volume ls`.
+#
+# project      kind      source
+# shop         mariadb   shop-mariadb-1
+# shop         files     volume:shop_uploads
+# analytics    postgres  analytics-db-1
+# notes        files     dir:/srv/notes/data

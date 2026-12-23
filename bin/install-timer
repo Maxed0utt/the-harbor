@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Install (or update) the nightly backup timer for this server: this folder,
+# the current user, and BACKUP_TIME / TZ from .env.
+#
+#   bin/install-timer            install and enable, using sudo
+#   bin/install-timer --print    only show the generated units
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+print=false
+case ${1:-} in
+  '') ;;
+  --print) print=true ;;
+  *) sed -n '2,6p' "$0"; exit 2 ;;
+esac
+
+if [ -f "$ROOT/.env" ]; then
+  # shellcheck disable=SC1091
+  . "$ROOT/.env"
+fi
+time=${BACKUP_TIME:-03:30}
+zone=${TZ:-UTC}
+[[ $time =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || { echo "BACKUP_TIME must be HH:MM: $time" >&2; exit 2; }
+[[ $zone =~ ^[A-Za-z0-9_+/-]+$ ]] || { echo "bad TZ: $zone" >&2; exit 2; }
+[[ $ROOT =~ ^[A-Za-z0-9\ ._/-]+$ ]] || { echo "unsupported characters in path: $ROOT" >&2; exit 2; }
+
+render() {
+  sed -e "s|@USER@|$(id -un)|" -e "s|@GROUP@|$(id -gn)|" -e "s|@ROOT@|$ROOT|" \
+    -e "s|@TIME@|$time|" -e "s|@TZ@|$zone|" -e '/^# Template:/d' "$ROOT/systemd/$1.in"
+}
+
+units=(the-harbor-backup.service the-harbor-backup.timer)
+if $print; then
+  for unit in "${units[@]}"; do echo "# $unit"; render "$unit"; echo; done
+  exit 0
+fi
+
+[ "$(id -u)" -ne 0 ] || echo 'note: running as root, so backups will run as root' >&2
+for unit in "${units[@]}"; do
+  render "$unit" | sudo tee "/etc/systemd/system/$unit" > /dev/null
+done
+sudo systemctl daemon-reload
+sudo systemctl enable the-harbor-backup.timer
+sudo systemctl restart the-harbor-backup.timer
+systemctl list-timers the-harbor-backup.timer --no-pager

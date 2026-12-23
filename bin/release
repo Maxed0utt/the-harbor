@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Maintainers: cut a release. Writes the CHANGELOG section from the commits
+# since the last release, commits it and tags it. Does not push.
+#
+#   bin/release 1.1.0
+#   bin/release 1.1.0 --dry-run     only show the CHANGELOG section
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+die() { echo "$*" >&2; exit 1; }
+
+version=${1:-}
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { sed -n '2,6p' bin/release; exit 2; }
+tag=v$version
+git rev-parse -q --verify "refs/tags/$tag" > /dev/null && die "$tag already exists"
+last=$(git describe --tags --abbrev=0 --match 'v*' 2> /dev/null || true)
+if [ -n "$last" ]; then
+  [ "$(printf '%s\n' "$last" "$tag" | sort -V | tail -n 1)" = "$tag" ] || die "$tag is older than $last"
+fi
+
+if [ -n "$last" ]; then
+  notes=$(git log --reverse --no-merges --format='- %s (`%h`)' "$last..HEAD" -- . ':(exclude)CHANGELOG.md')
+else
+  notes='- First public release.'
+fi
+[ -n "$notes" ] || die "nothing changed since $last"
+section="## $tag - $(date +%F)"$'\n\n'"$notes"
+
+if [ "${2:-}" = --dry-run ]; then echo "$section"; exit 0; fi
+[ -z "$(git status --porcelain)" ] || die 'commit or stash your changes first'
+[ "$(git symbolic-ref --short HEAD)" = main ] || die 'release from main'
+
+marker='<!-- releases -->'
+grep -qxF "$marker" CHANGELOG.md || die "CHANGELOG.md has no $marker line"
+MARKER=$marker SECTION=$section awk '{print} $0 == ENVIRON["MARKER"] {print ""; print ENVIRON["SECTION"]}' CHANGELOG.md > CHANGELOG.md.tmp
+mv CHANGELOG.md.tmp CHANGELOG.md
+git add CHANGELOG.md
+git commit -q -m "Release: $tag"
+git tag -a "$tag" -m "The Harbor $tag"
+echo "Tagged $tag. Publish it with: git push origin main $tag"

@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# See what changed in The Harbor since you last updated, and take only the
+# changes you want. Every upstream commit is one self-contained change.
+#
+#   bin/update                      new changes, grouped by release
+#   bin/update --declined           changes you said no to earlier
+#   bin/update show <id>            one change in full
+#   bin/update apply --take <id,id|all> [--decline <id,id|all>] [--dry-run]
+#
+# `apply` works on a new harbor-update/... branch and never touches the branch
+# you were on. Answers are remembered in .harbor-updates, which is committed.
+# A change declined earlier can still be taken later.
+#
+# Options: --main also offers changes that are not in a release yet.
+# HARBOR_UPSTREAM overrides the repository to update from.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+UPSTREAM=${HARBOR_UPSTREAM:-https://github.com/Maxed0utt/the-harbor.git}
+LEDGER=.harbor-updates
+# Release bookkeeping, not a change anybody has to decide on.
+PATHS=(-- . ':(exclude)CHANGELOG.md')
+
+die() { echo "$*" >&2; exit 1; }
+short() { git rev-parse --short "$1"; }
+subject() { git log -1 --format=%s "$1"; }
+usage() { sed -n '2,15p' "$ROOT/bin/update" | sed 's/^# \{0,1\}//'; }
+
+# --- what is new --------------------------------------------------------------
+
+declare -A state=() release=()
+changes=()   # every upstream change since the common ancestor, oldest first
+releases=()  # releases since then, oldest first
+
+load() {
+  # Kept in their own refs, so your remotes, branches and tags stay as they are.
+  git fetch -q --no-tags --prune "$UPSTREAM" \
+    '+refs/heads/main:refs/harbor/main' '+refs/tags/v*:refs/harbor/tags/v*' \
+    || die "could not fetch $UPSTREAM"
+
+  base=$(git merge-base HEAD refs/harbor/main) || die \
+    "this copy shares no history with $UPSTREAM. It has to start as a git clone (not a zip or a shallow clone; try: git fetch --unshallow)."
+
+  local tag previous=$base sha status rest
+  latest=$(git for-each-ref --sort=-v:refname --merged=refs/harbor/main --format='%(refname)' --count=1 refs/harbor/tags)
+  if $include_main || [ -z "$latest" ]; then target=refs/harbor/main; else target=$latest; fi
+
+  while read -r tag; do
+    [ -n "$tag" ] || continue
+    git merge-base --is-ancestor "$tag" "$base" && continue
+    releases+=("${tag##*/}")
+    while read -r sha; do release[$sha]=${tag##*/}; done < <(git rev-list "$previous..$tag")
+    previous=$tag
+  done < <(git for-each-ref --sort=v:refname --merged="$target" --format='%(refname)' refs/harbor/tags)
+
+  mapfile -t changes < <(git rev-list --reverse --topo-order --no-merges "$base..$target" "${PATHS[@]}")
+
+  # Already here: same patch, or picked by hand with `git cherry-pick -x`.
+  while read -r status sha; do
+    if [ "$status" = - ]; then state[$sha]=taken; fi
+  done < <(git cherry HEAD "$target" "$base")
+  while read -r sha; do state[$sha]=taken; done \
+    < <(git log --format=%B "$base..HEAD" | sed -n 's/^(cherry picked from commit \([0-9a-f]\{40\}\))$/\1/p')
+  if [ -f "$LEDGER" ]; then
+    while read -r status sha rest; do
+      case $status in taken|declined) state[$sha]=$status ;; esac
+    done < "$LEDGER"
+  fi
+}
+
+print_changes() {
+  local wanted=$1 name sha files heading shown=0
+  for name in "${releases[@]}" unreleased; do
+    heading=''
+    for sha in "${changes[@]}"; do
+      [ "${release[$sha]:-unreleased}" = "$name" ] && [ "${state[$sha]:-new}" = "$wanted" ] || continue
+      [ -n "$heading" ] || { heading=$name; printf '\n%s\n' "$name"; }
+      files=$(git diff-tree --root --no-commit-id --name-only -r "$sha" | paste -sd' ')
+      printf '  %s  %s\n           %s\n' "$(short "$sha")" "$(subject "$sha")" "$files"
+      shown=$((shown + 1))
+    done
+  done
+  [ "$shown" -gt 0 ] || printf '\n  none\n'
+}
+
+list() {
+  local waiting declined=0 sha
+  load
+  if $only_declined; then echo 'Declined earlier:'; print_changes declined; return; fi
+  echo "Latest release: ${latest##*/}"
+  echo 'New since you last updated:'
+  print_changes new
+  for sha in "${changes[@]}"; do [ "${state[$sha]:-}" != declined ] || declined=$((declined + 1)); done
+  echo
+  [ "$declined" -eq 0 ] || echo "$declined declined earlier (bin/update --declined)"
+  waiting=$(git rev-list --count --no-merges "$target..refs/harbor/main" "${PATHS[@]}")
+  [ "$waiting" -eq 0 ] || echo "$waiting not released yet (bin/update --main)"
+}
+
+# --- taking and declining -------------------------------------------------------
+
+# Expand "a,b" or "all" into full commit ids, one per line.
+expand() {
+  local id sha found
+  if [ "$1" = all ]; then
+    for sha in "${changes[@]}"; do [ -n "${state[$sha]:-}" ] || echo "$sha"; done
+    return
+  fi
+  for id in ${1//,/ }; do
+    [[ $id =~ ^[0-9a-f]{4,40}$ ]] || { echo "not a change id: $id" >&2; return 1; }
+    found=''
+    for sha in "${changes[@]}"; do
+      [[ $sha != "$id"* ]] || { [ -z "$found" ] || { echo "ambiguous id: $id" >&2; return 1; }; found=$sha; }
+    done
+    [ -n "$found" ] || { echo "not one of the offered changes: $id" >&2; return 1; }
+    echo "$found"
+  done
+}
+
+record() {
+  local status=$1 sha=$2
+  if [ -f "$LEDGER" ]; then
+    { grep -v " $sha " "$LEDGER" || true; } > "$LEDGER.tmp"
+    mv "$LEDGER.tmp" "$LEDGER"
+  else
+    echo '# Upstream changes already decided on. Written by bin/update; keep it committed.' > "$LEDGER"
+  fi
+  printf '%s %s %s\n' "$status" "$sha" "$(subject "$sha")" >> "$LEDGER"
+}
+
+# Cherry-pick one change in folder $1. Returns 1, leaving nothing behind, on conflict.
+pick() {
+  if git -C "$1" cherry-pick -x "$2" > /dev/null 2>&1; then return 0; fi
+  conflicts=$(git -C "$1" diff --name-only --diff-filter=U | paste -sd' ')
+  # Nothing left to apply: the change is already here in another form.
+  if [ -z "$conflicts" ] && git -C "$1" rev-parse -q --verify CHERRY_PICK_HEAD > /dev/null \
+    && git -C "$1" diff --quiet HEAD; then
+    git -C "$1" cherry-pick --skip > /dev/null 2>&1
+    return 0
+  fi
+  git -C "$1" cherry-pick --abort > /dev/null 2>&1 || true
+  return 1
+}
+
+next_steps() {
+  local files=$1
+  echo
+  echo 'Next, after reviewing the branch and merging it:'
+  if grep -qE '^(panel/|docker-compose\.yml)' <<< "$files"; then echo '  docker compose up -d --build     (panel changed)'; fi
+  if grep -qE '^(systemd/|bin/install-timer)' <<< "$files"; then echo '  bin/install-timer                (nightly timer changed)'; fi
+  if grep -qE '^(bin/backup|bin/notify|tools/)' <<< "$files"; then echo '  bin/backup <one project>         (backup script changed: test it)'; fi
+  if grep -qE '^(\.env\.example|config/.*\.example)' <<< "$files"; then echo '  compare your .env and config/ with the .example files (settings changed)'; fi
+  echo '  git push                         (if you keep your version online)'
+}
+
+apply() {
+  local sha where taken=() declined=() stopped='' branch start files
+  local -A take=() decline=()
+  [ -n "$take_arg$decline_arg" ] || die 'say what to --take and/or --decline'
+  [ "$take_arg" != all ] || [ "$decline_arg" != all ] || die 'only one of --take and --decline can be "all"'
+  git var GIT_COMMITTER_IDENT > /dev/null 2>&1 || die 'git does not know who you are: set user.name and user.email first'
+  [ -z "$(git status --porcelain)" ] || die 'there are uncommitted changes; commit or stash them first'
+  load
+
+  local take_ids decline_ids
+  take_ids=$(expand "$take_arg") || exit 1
+  decline_ids=$(expand "$decline_arg") || exit 1
+  for sha in $take_ids; do take[$sha]=1; done
+  for sha in $decline_ids; do
+    if [ -n "${take[$sha]:-}" ]; then
+      # "all" means everything not named on the other side.
+      if [ "$take_arg" = all ]; then unset "take[$sha]"
+      elif [ "$decline_arg" = all ]; then continue
+      else die "both taken and declined: $(short "$sha")"; fi
+    fi
+    [ "${state[$sha]:-}" != taken ] || die "already part of your version: $(short "$sha"). Undo it with git revert."
+    decline[$sha]=1
+  done
+  [ $((${#take[@]} + ${#decline[@]})) -gt 0 ] || { echo 'Nothing new to decide.'; return; }
+
+  if $dry_run; then
+    scratch=$(mktemp -d)
+    trap 'git worktree remove --force "$scratch/tree" 2> /dev/null || true; rm -rf "$scratch"' EXIT
+    where=$scratch/tree
+    git worktree add -q --detach "$where" HEAD
+  else
+    where=$ROOT
+    branch=$(git symbolic-ref -q --short HEAD || true)
+    if [[ $branch != harbor-update/* ]]; then
+      start=harbor-update/${latest##*/}
+      branch=$start
+      for ((n = 2; ; n++)); do
+        git show-ref -q --verify "refs/heads/$branch" || break
+        branch=$start-$n
+      done
+      git switch -q -c "$branch"
+    fi
+  fi
+
+  start=$(git -C "$where" rev-parse HEAD)
+  # Upstream order, whatever order the ids were given in.
+  for sha in "${changes[@]}"; do
+    if [ -n "${decline[$sha]:-}" ]; then declined+=("$sha"); continue; fi
+    [ -n "${take[$sha]:-}" ] || continue
+    if [ "${state[$sha]:-}" != taken ]; then
+      pick "$where" "$sha" || { stopped=$sha; break; }
+    fi
+    taken+=("$sha")
+    echo "  took      $(short "$sha")  $(subject "$sha")"
+  done
+  # Declines hold even when a conflict stopped the loop early.
+  declined=("${!decline[@]}")
+  for sha in "${declined[@]}"; do echo "  declined  $(short "$sha")  $(subject "$sha")"; done
+  files=$(git -C "$where" diff --name-only "$start" HEAD)
+
+  if ! $dry_run && [ $((${#taken[@]} + ${#declined[@]})) -gt 0 ]; then
+    for sha in "${taken[@]}"; do record taken "$sha"; done
+    for sha in "${declined[@]}"; do record declined "$sha"; done
+    git add "$LEDGER"
+    git diff --cached --quiet || git commit -q -m "Update: ${#taken[@]} taken, ${#declined[@]} declined from The Harbor ${latest##*/}"
+  fi
+
+  if [ -n "$stopped" ]; then
+    echo
+    echo "CONFLICT  $(short "$stopped")  $(subject "$stopped")"
+    echo "  in: ${conflicts:-unknown}"
+    echo '  This change overlaps with your own edits, or builds on one you do not have.'
+    if $dry_run; then
+      echo '  Changes after it were not tried.'
+    else
+      echo '  Nothing from it was applied, and changes after it were not tried. Decline it, or:'
+      echo "    git cherry-pick -x $stopped"
+      echo '    (fix the files, git add them, git cherry-pick --continue)'
+      echo '  then run the same bin/update apply command again to finish.'
+    fi
+    return 2
+  fi
+  if $dry_run; then echo; echo 'Applies cleanly. Dry run: nothing was changed.'; return; fi
+  echo
+  echo "On branch $branch."
+  next_steps "$files"
+}
+
+# --- main ---------------------------------------------------------------------
+
+# In a function, so an update that replaces this file cannot affect a running copy.
+main() {
+  local command=list
+  include_main=false only_declined=false dry_run=false take_arg='' decline_arg='' conflicts='' id=''
+  while [ $# -gt 0 ]; do
+    case $1 in
+      list|apply) command=$1; shift ;;
+      show) command=show; id=${2:?which change?}; shift 2 ;;
+      --take) take_arg=${2:?--take needs a value}; shift 2 ;;
+      --decline) decline_arg=${2:?--decline needs a value}; shift 2 ;;
+      --main) include_main=true; shift ;;
+      --declined) only_declined=true; shift ;;
+      --dry-run) dry_run=true; shift ;;
+      -h|--help) usage; return ;;
+      *) usage >&2; return 1 ;;
+    esac
+  done
+  cd "$ROOT"
+  case $command in
+    list) list ;;
+    show) load; id=$(expand "$id") || return 1; git --no-pager show --stat --patch "$id" ;;
+    apply) apply ;;
+  esac
+}
+main "$@"
+exit

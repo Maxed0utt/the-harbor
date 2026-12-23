@@ -1,0 +1,14 @@
+# Template: bin/install-timer fills in the @...@ values.
+[Unit]
+Description=The Harbor: encrypted backup of every project to R2
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@GROUP@
+ExecStart="@ROOT@/bin/backup" --reason nightly
+Nice=10
+IOSchedulingClass=idle

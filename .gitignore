@@ -1,0 +1,11 @@
+node_modules/
+.env
+*.age
+*.sql
+*.sql.gz
+state/*
+!state/.gitkeep
+staging/
+# This server's own setup; copy the .example files to create them.
+config/backups.conf
+config/backup-recipient.txt

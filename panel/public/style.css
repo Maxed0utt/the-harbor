@@ -1,0 +1,205 @@
+/* The Harbor panel. Light and dark follow the OS; all text pairs meet WCAG AA. */
+
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --border: #d5d9e0;
+  --text: #1b1f24;
+  --muted: #545d68;
+  --link: #0b57b4;
+  --ok-bg: #dcf3e3;
+  --ok-text: #11592b;
+  --warn-bg: #fff1c7;
+  --warn-text: #6b4a00;
+  --bad-bg: #fde0de;
+  --bad-text: #8a1c14;
+  --idle-bg: #e7e9ed;
+  --idle-text: #3d444d;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12151a;
+    --card: #1b1f26;
+    --border: #2f3640;
+    --text: #e6e9ee;
+    --muted: #a3acb8;
+    --link: #7cb4ff;
+    --ok-bg: #143a22;
+    --ok-text: #8fe3a9;
+    --warn-bg: #3d3110;
+    --warn-text: #f4d27a;
+    --bad-bg: #4a1a17;
+    --bad-text: #ffaba3;
+    --idle-bg: #2a3039;
+    --idle-text: #c4cbd5;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.45 system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+.top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 1rem;
+  padding: 1rem 1.5rem 0;
+}
+
+.top h1 {
+  margin: 0;
+  font-size: 1.4rem;
+}
+
+.top p {
+  margin: 0;
+  color: var(--muted);
+}
+
+main {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 26rem), 1fr));
+  gap: 1rem;
+  padding: 1rem 1.5rem 2rem;
+}
+
+.project {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.9rem 1rem;
+}
+
+.project header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1rem;
+}
+
+.project h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.count,
+.directory,
+.note,
+small {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.directory {
+  margin: 0.15rem 0 0;
+  font-family: ui-monospace, monospace;
+  overflow-wrap: anywhere;
+}
+
+.project ul {
+  list-style: none;
+  margin: 0.6rem 0 0;
+  padding: 0;
+}
+
+.service {
+  display: grid;
+  grid-template-columns: 6.5rem 1fr;
+  gap: 0.15rem 0.6rem;
+  padding: 0.45rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.service.stopped .service-name {
+  color: var(--muted);
+}
+
+.ports {
+  grid-column: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 0.8rem;
+}
+
+.port {
+  font-family: ui-monospace, monospace;
+}
+
+.port-link {
+  color: var(--link);
+  font-weight: 600;
+}
+
+.port-link:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+
+.health {
+  align-self: start;
+  justify-self: start;
+  padding: 0.05rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  background: var(--idle-bg);
+  color: var(--idle-text);
+}
+
+.health-healthy,
+.health-running {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.health-starting {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.health-unhealthy,
+.health-dead {
+  background: var(--bad-bg);
+  color: var(--bad-text);
+}
+
+.error {
+  grid-column: 1 / -1;
+  padding: 1rem;
+  border-radius: 10px;
+  background: var(--bad-bg);
+  color: var(--bad-text);
+}
+
+.backup {
+  margin: 0.4rem 0 0;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.backup-detail {
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.backup-ok {
+  color: var(--ok-text);
+}
+
+.backup-stale {
+  color: var(--warn-text);
+}
+
+.backup-failed {
+  color: var(--bad-text);
+}
